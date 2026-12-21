@@ -35,6 +35,14 @@ CSV = (
     '"Greg","Dorvil","11665","","","Active","74","","","True","8","99"\r\n'
 )
 ARCHIVE_NAME = "CardholderExport_27_21.zip"
+TOKEN = "CfDJ8-export-screen-token"
+# The export screen as a live install (hosted105, Dec 2026) served it, cut to
+# what the client reads: its anti-forgery token, after other attributes.
+EXPORT_SCREEN = (
+    '<form method="post" id="myForm" role="form">'
+    '<input class="form-check-input" type="checkbox" name="IncludeImages" id="IncludeImages" value="true">'
+    f'<input name="__RequestVerificationToken" type="hidden" value="{TOKEN}"/></form>'
+)
 
 
 def _zip() -> bytes:
@@ -64,7 +72,12 @@ def exporter(monkeypatch):
         def handler(request: httpx.Request) -> httpx.Response:
             seen.append(request)
             path = request.url.path
+            if path == "/DatabaseFunctions/ExportCardholders":
+                return httpx.Response(200, text=EXPORT_SCREEN)
             if path.endswith("/ExportCardholdersNow"):
+                # ASP.NET Core's anti-forgery check: the cookie alone is a 400.
+                if request.headers.get("RequestVerificationToken") != TOKEN:
+                    return httpx.Response(400, text="<h1>Bad Request</h1><p>Antiforgery token validation failed.</p>")
                 return httpx.Response(200, json=True)
             if path == "/api/LongOperationStatus":
                 return httpx.Response(200, json=queue.pop(0) if queue else _status())
@@ -157,8 +170,31 @@ def test_starting_the_job_is_unchanged(exporter):
     start = _only(seen, "/DatabaseFunctions/ExportCardholders/ExportCardholdersNow")
     assert start.method == "POST"
     body = json.loads(start.content)
-    assert body["IncudeImages"] is False, "Millennium's own spelling"
+    assert body["IncludeImages"] is False, "as the export screen spells it"
     assert body["cards"] == [1, 2, 3]
+
+
+def test_the_job_is_started_with_the_screens_anti_forgery_token(exporter):
+    """Seen live (Dec 2026): sent with the cookie alone, the start answered
+    400 on every cycle and the install was never read."""
+    client, seen = exporter()
+    client.export_cardholders()
+
+    paths = [r.url.path for r in seen]
+    screen = paths.index("/DatabaseFunctions/ExportCardholders")
+    start = paths.index("/DatabaseFunctions/ExportCardholders/ExportCardholdersNow")
+    assert screen < start, "the token is read from the screen first"
+    assert seen[start].headers["RequestVerificationToken"] == TOKEN
+
+
+def test_a_refused_start_logs_what_millennium_said(exporter, monkeypatch, caplog):
+    client, _ = exporter()
+    monkeypatch.setattr(client, "_page_token", lambda path: "stale")
+
+    with pytest.raises(MillenniumError, match="HTTP 400"):
+        client.export_cardholders()
+
+    assert "Bad Request Antiforgery token validation failed." in caplog.text
 
 
 # =====================================================================
@@ -188,5 +224,6 @@ def test_a_failed_job_is_not_downloaded(exporter):
 def test_the_export_asks_for_all_ten_access_levels(exporter):
     client, seen = exporter()
     client.export_cardholders()
-    ids = {f["ID"] for f in json.loads(seen[0].content)["fields"]}
+    start = _only(seen, "/DatabaseFunctions/ExportCardholders/ExportCardholdersNow")
+    ids = {f["ID"] for f in json.loads(start.content)["fields"]}
     assert set(range(200, 210)) | set(range(456, 466)) | set(range(712, 722)) <= ids

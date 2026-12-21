@@ -46,6 +46,8 @@ def importer(monkeypatch):
             if path.endswith("/SelectFields"):
                 return httpx.Response(200, text=upload_page)
             if path.endswith("/ImportCardholdersNow"):
+                if request.headers.get("RequestVerificationToken") != TOKEN:
+                    return httpx.Response(400, text="Antiforgery token validation failed.")
                 return httpx.Response(200, json=started)
             if path == "/api/LongOperationStatus":
                 return httpx.Response(200, json=_status())

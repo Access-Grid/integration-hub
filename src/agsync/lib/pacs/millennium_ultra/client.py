@@ -220,8 +220,8 @@ def _is_cardholder_form(html: str) -> bool:
 
 _EXPORT_REQUEST = {
     "format": 1,
-    # Millennium's own spelling; correcting it silently disables the flag.
-    "IncudeImages": False,
+    # As the export screen spells it (its checkbox is name="IncludeImages").
+    "IncludeImages": False,
     "tenants": [0],
     "cards": list(CARD_SLOTS),
     "fields": [{"ID": fid, "Name": name} for fid, name in _EXPORT_FIELDS],
@@ -489,10 +489,14 @@ class MillenniumUltraClient:
 
         Raises MillenniumError if the job fails or does not finish in time.
         """
+        # The screen's anti-forgery token goes in a header: with the cookie
+        # alone, a live install answered 400 and no export ever ran.
+        token = self._page_token("/DatabaseFunctions/ExportCardholders")
         started = self._post_json(
             "/DatabaseFunctions/ExportCardholders/ExportCardholdersNow",
             _EXPORT_REQUEST,
             referer="/DatabaseFunctions/ExportCardholders",
+            token=token,
         )
         if started is not True:
             raise MillenniumError(f"Millennium refused to start the export: {started!r}")
@@ -554,6 +558,7 @@ class MillenniumUltraClient:
                 "DontReplaceAccessLevel": False,
             },
             referer="/DatabaseFunctions/ImportCardholders/SelectFields",
+            token=token,
         )
         if started is not True:
             raise MillenniumError(f"Millennium refused to start the import: {started!r}")
@@ -673,8 +678,13 @@ class MillenniumUltraClient:
         )
         return response.content
 
-    def _post_json(self, path: str, payload: dict[str, Any], referer: str) -> Any:
-        """POST JSON the way the UI's own XHRs do, and read JSON back."""
+    def _post_json(self, path: str, payload: dict[str, Any], referer: str, token: str) -> Any:
+        """POST JSON the way the UI's own XHRs do, and read JSON back.
+
+        `token` is a page's __RequestVerificationToken, sent as the
+        RequestVerificationToken header as the UI's scripts do. ASP.NET Core
+        checks it against the anti-forgery cookie and answers 400 without it.
+        """
         self._pace()
         response = self._http.post(
             self._url(path),
@@ -685,10 +695,16 @@ class MillenniumUltraClient:
                 "X-Requested-With": "XMLHttpRequest",
                 "Origin": self.base_url,
                 "Referer": self._url(referer),
+                "RequestVerificationToken": token,
             },
         )
         self._check_auth(response)
         if response.status_code >= 400:
+            # What Millennium said is what says why: an anti-forgery failure,
+            # or which part of the request it refused.
+            said = " ".join(re.sub(r"<[^>]+>", " ", response.text or "").split())[:300]
+            logger.error("Millennium: POST %s -> HTTP %s: %s", path, response.status_code,
+                         said or "(empty body)")
             raise MillenniumError(f"POST {path} -> HTTP {response.status_code}")
         try:
             return response.json()
