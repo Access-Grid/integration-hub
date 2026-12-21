@@ -22,6 +22,21 @@ FIXTURES = pathlib.Path(__file__).parent / "millennium_fixtures"
 TOKEN = "form-token-123"
 INDEX = f'<form><input name="__RequestVerificationToken" type="hidden" value="{TOKEN}"/></form>'
 SELECT_FIELDS = '<div class="list-group fields-list" id="selected_fields"></div>'
+# The mapping screen as Millennium 9.8 serves it after an accepted upload
+# (hosted105, Dec 2026), cut to its lists: no selected_fields any more.
+SELECT_FIELDS_9_8 = (
+    '<script>const isSessionExpired = false;</script><form method="post" id="myForm" role="form">'
+    '<ul id="available-block"><li data-user-column-id="0">EmployeeID</li></ul>'
+    '<ul id="system-block"><li data-screen-number="1" data-id="1" data-card="0" data-tenant-id="0">'
+    '<span>First Name</span></li></ul><ul id="assigned-block"></ul></form>'
+)
+# The same screen when the session has timed out: a 200, an alert, no fields.
+SELECT_FIELDS_EXPIRED = (
+    '<form method="post" id="myForm" role="form"><div class="alert alert-danger" role="alert">'
+    '<ul class="mb-0"><li>Your session has expired.</li></ul></div>'
+    '<ul id="available-block"></ul><ul id="system-block"></ul><ul id="assigned-block"></ul></form>'
+    '<script>const isSessionExpired = true;</script>'
+)
 SUCCESS_LOG = (FIXTURES / "import_log_cards_skipped.txt").read_text()
 
 
@@ -159,3 +174,20 @@ def test_an_added_cardholder_is_an_error(importer, caplog):
     with caplog.at_level(logging.ERROR):
         client.import_cardholders(_file())
     assert "Millennium import added 1 cardholder(s)" in caplog.text
+
+
+def test_the_9_8_mapping_screen_is_recognised(importer):
+    """Seen live (Dec 2026): Millennium 9.8 accepted the upload, but its
+    mapping screen has no selected_fields, and every import was refused."""
+    client, seen = importer(upload_page=SELECT_FIELDS_9_8)
+    client.import_cardholders(_file())
+    assert [r.url.path for r in seen][2] == "/DatabaseFunctions/ImportCardholders/ImportCardholdersNow"
+
+
+def test_an_expired_session_on_upload_asks_for_a_reconnect(importer):
+    from agsync.lib.pacs.millennium_ultra.client import MillenniumAuthError
+
+    client, seen = importer(upload_page=SELECT_FIELDS_EXPIRED)
+    with pytest.raises(MillenniumAuthError, match="reconnect"):
+        client.import_cardholders(_file())
+    assert not [r for r in seen if r.url.path.endswith("/ImportCardholdersNow")], "nothing is started"
