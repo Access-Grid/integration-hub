@@ -241,6 +241,20 @@ class MillenniumAuthError(MillenniumError, PacsAuthExpired):
     """The captured session is gone — a human must re-run AG Connect."""
 
 
+def _is_mapping_page(html: str) -> bool:
+    """The import's field-mapping screen, which follows an accepted upload."""
+    if 'id="selected_fields"' in html:
+        return True
+    # An expired session renders the same screen with no fields to map to.
+    return ('id="system-block"' in html and 'id="assigned-block"' in html
+            and "data-id=" in html.split('id="system-block"', 1)[1])
+
+
+def _session_expired(html: str) -> bool:
+    """Millennium 9.8 renders a screen, not a redirect, for a timed-out session."""
+    return re.search(r"isSessionExpired\s*=\s*true", html) is not None
+
+
 def normalize_base_url(url: str) -> str:
     """Reduce whatever the operator pasted to the site's origin.
 
@@ -539,9 +553,13 @@ class MillenniumUltraClient:
             headers={"Referer": self._url("/DatabaseFunctions/ImportCardholders/Index")},
         )
         self._check_auth(response)
+        if _session_expired(response.text):
+            raise MillenniumAuthError("Millennium session expired — reconnect via AG Connect")
         # The field-mapping page, recognised by its lists' ids rather than by
-        # English text.
-        if response.status_code != 200 or 'id="selected_fields"' not in response.text:
+        # English text: `selected_fields` before Millennium 9.8, the
+        # system/assigned blocks since (seen live, Dec 2026). Matching only
+        # the old id refused every import on 9.8 with the file accepted.
+        if response.status_code != 200 or not _is_mapping_page(response.text):
             raise MillenniumError(
                 f"Millennium did not accept the import file (HTTP {response.status_code})"
             )
