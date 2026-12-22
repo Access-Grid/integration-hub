@@ -13,15 +13,18 @@ Endpoints, all verified against a live install (hosted105.mgiaccess.com):
   GET  /Cardholders/Cardholders/Index/{id}?pw=200
         The cardholder detail screen. Also the only place card formats are
         enumerated (in each slot's <select>), and the source of the
-        __RequestVerificationToken that DeleteCard requires.
+        __RequestVerificationToken the save posts back.
   POST /Cardholders/Cardholders/Index/{id}
         Full-form save. See html_form — every field must be echoed back.
   GET  /Cardholders/Cardholders/ValidateEncodedCardNumber?...
         "true" when a facility-code/card-number pair is free.
   POST /Cardholders/Cardholders/DeleteCard   (ID, CardID)
-        Removes a card from its slot. Used when AccessGrid has deleted a
-        credential we wrote and the slot should be released; suspension is
-        a different thing and unchecks Card_N_Active instead.
+        Removed a card from its slot before Millennium 9.8, which has no
+        such request: its screen empties the slot and saves the cardholder,
+        the card's CardID kept. delete_card_by_number does the same. Used
+        when AccessGrid has deleted a credential we wrote and the slot should
+        be released; suspension is a different thing and unchecks
+        Card_N_Active instead.
 
 There is no endpoint for creating a card: the full-form save does it. An
 empty Card_N_CardID tells Millennium to mint one and assign the id itself,
@@ -239,6 +242,64 @@ class MillenniumError(RuntimeError):
 
 class MillenniumAuthError(MillenniumError, PacsAuthExpired):
     """The captured session is gone — a human must re-run AG Connect."""
+
+
+def _search_results(html: str) -> list[dict] | None:
+    """The rows of a cardholder search, or None when the page carries none.
+
+    Before Millennium 9.8 they sat in `var data = [...]`; since, in the
+    page's `pageConst` as `data: [...]` (seen live, Dec 2026).
+    """
+    found = re.search(r"var data = (\[.*?\]);\s*</script>", html, re.S)
+    if not found:
+        const = html.find("pageConst")
+        if const == -1:
+            return None
+        found = re.search(r"\bdata\s*:\s*(\[.*?\])\s*,?\s*\n", html[const:], re.S)
+    if not found:
+        return None
+    try:
+        rows = json.loads(found.group(1))
+    except ValueError:
+        return None
+    return rows if isinstance(rows, list) else None
+
+
+# What the cardholder screen sends for a card slot the operator emptied.
+_EMPTIED_CARD_TEXT = (
+    "PrintedCardNumber", "ActivationDate", "EncodedCardNumber", "ExpirationDate",
+    "FacilityCode", "PinCode", "IssueCode",
+)
+
+
+def _empty_slot(form, slot: int) -> None:
+    """Empty a card slot as the 9.8 cardholder screen does when a card is deleted.
+
+    Its number, facility code, dates and levels go, its Active box is
+    unticked, and its format falls back to the one an empty slot shows. Its
+    CardID stays: that is how the save says which card was removed.
+    """
+    prefix = f"Card_{slot}_"
+    for field in _EMPTIED_CARD_TEXT:
+        if form.find(prefix + field) is not None:
+            form.set_value(prefix + field, "")
+    if form.find(prefix + "AccessLevels") is not None:
+        form.set_value(prefix + "AccessLevels", "{}")
+    if form.find(prefix + "Active") is not None:
+        form.set_checked(prefix + "Active", False)
+    empty_format = next(
+        (
+            form.value(f"Card_{n}_CardFormat") for n in CARD_SLOTS
+            if n != slot and not form.value(f"Card_{n}_EncodedCardNumber").strip()
+            and form.find(f"Card_{n}_CardFormat") is not None
+        ),
+        None,
+    )
+    if empty_format is not None:
+        try:
+            form.set_value(prefix + "CardFormat", empty_format)
+        except KeyError:
+            pass  # not an option here; the format of an empty slot does not matter
 
 
 def _is_mapping_page(html: str) -> bool:
@@ -619,14 +680,14 @@ class MillenniumUltraClient:
             headers={"Referer": self._url("/Cardholders/Cardholders/Search")},
         )
         self._check_auth(response)
-        found = re.search(r"var data = (\[.*?\]);\s*</script>", response.text, re.S)
-        if response.status_code != 200 or not found:
+        found = _search_results(response.text)
+        if response.status_code != 200 or found is None:
             raise MillenniumError(
                 f"Millennium's search for Employee ID {employee_id} did not return "
                 f"results (HTTP {response.status_code})"
             )
         ids = [
-            str(row["ID"]) for row in json.loads(found.group(1))
+            str(row["ID"]) for row in found
             if str(row.get("EmployeeID", "")).strip() == employee_id
         ]
         if len(ids) != 1:
@@ -800,46 +861,33 @@ class MillenniumUltraClient:
         The export names neither the record nor the card's id, so both are
         read here: the record from a search, the card from that record's
         page. A card that is not on the cardholder is refused, not guessed.
+
+        Deleted as Millennium 9.8's own screen deletes one, which has no
+        delete request of its own: the slot is emptied and the cardholder
+        saved, the card's CardID kept so the server knows which card went
+        (captured live, Dec 2026). The record is read again afterwards and
+        True returned only if the card is gone from it.
         """
         record_id = self.find_cardholder_id(employee_id)
         form = self.get_cardholder_form(record_id)
-        for slot in CARD_SLOTS:
-            prefix = f"Card_{slot}_"
-            if (
-                form.value(prefix + "EncodedCardNumber").strip() == str(card_number)
-                and form.value(prefix + "FacilityCode").strip() == str(facility_code)
-            ):
-                card_id = form.value(prefix + "CardID").strip()
-                if not card_id:
-                    break
-                return self.delete_card(record_id, card_id, form.token)
-        raise MillenniumError(
-            f"Employee ID {employee_id} holds no card {facility_code}/{card_number}"
+        slot = next(
+            (
+                n for n in CARD_SLOTS
+                if form.value(f"Card_{n}_EncodedCardNumber").strip() == str(card_number)
+                and form.value(f"Card_{n}_FacilityCode").strip() == str(facility_code)
+            ),
+            None,
         )
-
-    def delete_card(self, cardholder_id: str | int, card_id: str, token: str) -> bool:
-        """Remove a card from its slot.
-
-        Used when AccessGrid has deleted a credential we wrote, so the slot
-        it occupies can be released — a cardholder has only three, and one
-        held by a dead credential is one a real device cannot have.
-        Suspending is a different thing: it unchecks Card_N_Active and
-        leaves the card where it is.
-        """
-        self._pace()
-        response = self._http.post(
-            self._url("/Cardholders/Cardholders/DeleteCard"),
-            data={
-                "__RequestVerificationToken": token,
-                "ID": str(cardholder_id),
-                "CardID": str(card_id),
-            },
-            headers={
-                "Origin": self.base_url,
-                "Referer": self._url(
-                    f"/Cardholders/Cardholders/Index/{cardholder_id}?pw=200"
-                ),
-            },
+        if slot is None or not form.value(f"Card_{slot}_CardID").strip():
+            raise MillenniumError(
+                f"Employee ID {employee_id} holds no card {facility_code}/{card_number}"
+            )
+        _empty_slot(form, slot)
+        if not self.save_cardholder(record_id, form):
+            return False
+        after = self.get_cardholder_form(record_id)
+        return not any(
+            after.value(f"Card_{n}_EncodedCardNumber").strip() == str(card_number)
+            and after.value(f"Card_{n}_FacilityCode").strip() == str(facility_code)
+            for n in CARD_SLOTS
         )
-        self._check_auth(response)
-        return response.status_code == 200 and response.text.strip().lower() == "true"
