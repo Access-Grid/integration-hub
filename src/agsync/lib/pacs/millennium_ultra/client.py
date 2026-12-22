@@ -697,8 +697,17 @@ class MillenniumUltraClient:
         return ids[0]
 
     def _page_token(self, path: str) -> str:
-        """The anti-forgery token a page's form posts back."""
+        """The anti-forgery token a page's form posts back.
+
+        A dead session on Millennium 9.8 renders the screen anyway, flagged
+        isSessionExpired = true, and the request that follows answers a bare
+        `false`. Seen live (Dec 2026): ten such exports in a row read as
+        "refused to start" and paused the engine, where an expired session
+        should ask for a reconnect and resume once one arrives.
+        """
         page = self._get(path).text
+        if _session_expired(page):
+            raise MillenniumAuthError("Millennium session expired — reconnect via AG Connect")
         token = re.search(r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', page)
         if not token:
             raise MillenniumError(f"{path} carries no anti-forgery token")

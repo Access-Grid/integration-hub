@@ -227,3 +227,30 @@ def test_the_export_asks_for_all_ten_access_levels(exporter):
     start = _only(seen, "/DatabaseFunctions/ExportCardholders/ExportCardholdersNow")
     ids = {f["ID"] for f in json.loads(start.content)["fields"]}
     assert set(range(200, 210)) | set(range(456, 466)) | set(range(712, 722)) <= ids
+
+
+def test_an_expired_session_asks_for_a_reconnect_instead_of_failing(exporter, monkeypatch):
+    """Seen live (Dec 2026): a dead session renders the export screen with
+    isSessionExpired = true and the start answers `false`. Ten of those read as
+    "refused to start the export" and paused the engine; an expired session is
+    meant to ask for a reconnect and resume once one arrives."""
+    from agsync.lib.pacs import PacsAuthExpired
+
+    client, seen = exporter()
+    expired = EXPORT_SCREEN + "<script>const isSessionExpired = true;</script>"
+    real_get = client._http.get
+
+    def get(url, **kw):
+        if str(url).endswith("/DatabaseFunctions/ExportCardholders"):
+            return httpx.Response(200, text=expired, request=httpx.Request("GET", url))
+        return real_get(url, **kw)
+
+    monkeypatch.setattr(client._http, "get", get)
+    with pytest.raises(PacsAuthExpired, match="reconnect"):
+        client.export_cardholders()
+    assert not [r for r in seen if r.url.path.endswith("/ExportCardholdersNow")], "nothing is started"
+
+
+def test_a_live_session_screen_is_not_taken_for_an_expired_one(exporter):
+    client, _ = exporter()
+    assert "Dorvil" in client.export_cardholders()
